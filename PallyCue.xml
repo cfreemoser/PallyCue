@@ -125,4 +125,17 @@
 			</OnLoad>
 		</Scripts>
 	</Frame>
+
+	<Frame name="PallyCueAssign" parent="UIParent" frameStrata="DIALOG" enableMouse="true" movable="true" hidden="true">
+		<Size x="360" y="320"/>
+		<Anchors>
+			<Anchor point="CENTER"/>
+		</Anchors>
+		<Scripts>
+			<OnLoad>
+				tinsert(UISpecialFrames, "PallyCueAssign")
+				self:SetClampedToScreen(true)
+			</OnLoad>
+		</Scripts>
+	</Frame>
 </Ui>
