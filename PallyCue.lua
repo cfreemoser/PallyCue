@@ -49,6 +49,50 @@ local CASTER = {
 	SHAMAN = true,
 }
 
+-- PallyPower-family wire format: numeric class IDs per expansion flavor.
+-- Blessing IDs need no mapping — ours match the wire 1:1.
+local PP_CLASS_WRATH = {
+	WARRIOR = 1, ROGUE = 2, PRIEST = 3, DRUID = 4, PALADIN = 5, HUNTER = 6,
+	MAGE = 7, WARLOCK = 8, SHAMAN = 9, DEATHKNIGHT = 10, PET = 11,
+}
+local PP_CLASS_TBC = {
+	WARRIOR = 1, ROGUE = 2, PRIEST = 3, DRUID = 4, PALADIN = 5, HUNTER = 6,
+	MAGE = 7, WARLOCK = 8, SHAMAN = 9, PET = 10,
+}
+local PP_CLASS_VANILLA = {
+	WARRIOR = 1, ROGUE = 2, PRIEST = 3, DRUID = 4, PALADIN = 5, HUNTER = 6,
+	MAGE = 7, WARLOCK = 8, PET = 9,
+}
+-- Realms where 3.3.5a clients play a TBC-flavor world (PallyPower-Improved
+-- flavor detection); everywhere else a 3.3.5a client is Wrath-flavored.
+local PP_TBC_REALMS = { ["Kezan"] = true, ["Menethil"] = true, ["Gurubashi"] = true }
+
+local function PPClassTable()
+	if isVanilla and not isWrath then
+		return PP_CLASS_VANILLA
+	end
+	if isTBC and not isWrath then
+		return PP_CLASS_TBC
+	end
+	if PP_TBC_REALMS[GetRealmName and GetRealmName() or ""] then
+		return PP_CLASS_TBC
+	end
+	return PP_CLASS_WRATH
+end
+
+local function PPFlavorGuess()
+	if isVanilla and not isWrath then
+		return "Vanilla"
+	end
+	if isTBC and not isWrath then
+		return "TBC"
+	end
+	if PP_TBC_REALMS[GetRealmName and GetRealmName() or ""] then
+		return "TBC"
+	end
+	return "Wrath"
+end
+
 local COLORS = {
 	missing = {1.0, 0.18, 0.14},
 	expiring = {1.0, 0.84, 0.18},
@@ -63,6 +107,9 @@ local defaults = {
 	melee = 2,
 	caster = 1,
 	tank = 3,
+	healer = 1,
+	mode = "simple",
+	assign = {},
 	watchRF = true,
 	selfWarn = 5,
 	watchPets = false,
@@ -104,6 +151,18 @@ local armed = {}
 local listRows = {}
 local setupControls = {}
 local enabled
+
+-- Advanced-mode assignment sync (PLPWR wire, PallyPower-compatible)
+local myName
+local ppMirror = {}   -- [paladinName] = { [classID] = blessingID } live state
+local ppNormal = {}   -- [paladinName] = { [classID] = { [targetName] = blessingID } }
+local ppSkills = {}   -- [paladinName] = { [blessingID] = { rank, talent } }
+local ppAuraSkills = {} -- [paladinName] = { [auraID] = { rank, talent } }
+local ppAura = {}     -- [paladinName] = auraID
+local ppPeers = {}    -- [paladinName] = true once heard over the wire
+local ppFree = {}     -- [paladinName] = freeassign flag
+local ppFlavorActive  -- SavedVariables flavor key of a local PallyPower, if any
+local lastGrouped = false
 
 local function CopyDefaults(src, dst)
 	dst = dst or {}
@@ -175,6 +234,19 @@ local function IsTank(unit)
 	end
 	-- Paladin tanks often have no formal role; Righteous Fury is the signal.
 	return HasRighteousFury(unit)
+end
+
+local function IsHealer(unit, class)
+	if unit and UnitGroupRolesAssigned then
+		local role = UnitGroupRolesAssigned(unit)
+		if role == "HEALER" then
+			return true
+		end
+	end
+	-- Hybrid healing specs can't be detected without inspecting talents;
+	-- the role API and the Priest class are the reliable signals, and
+	-- precise per-class answers come from assignments in advanced mode.
+	return class == "PRIEST"
 end
 
 local function FormatTime(remain)
@@ -300,9 +372,44 @@ function addon.InitSpells()
 	end
 end
 
-local function BlessingIdFor(class, unit)
+local function PPClassIDFor(class, isPet)
+	local tbl = PPClassTable()
+	if isPet then
+		-- Pets read as their owner-derived class on some clients and as
+		-- "PET" on others; both map cleanly onto the wire table.
+		return tbl[class] or tbl.PET
+	end
+	return tbl[class]
+end
+
+-- Advanced mode: assignments first (normal override, then class-wide),
+-- then the simple-mode category heuristics as fallback for anything the
+-- raid did not assign.
+local function BlessingIdFor(class, unit, isPet)
+	if DB.mode == "advanced" and myName then
+		local classID = PPClassIDFor(class, isPet)
+		if classID then
+			local normal = ppNormal[myName] and ppNormal[myName][classID]
+			if normal and unit then
+				local id = normal[GetUnitName(unit, false)]
+				if id and id > 0 and blessingNames[id] then
+					return id
+				end
+			end
+			local mine = ppMirror[myName]
+			if mine then
+				local id = mine[classID]
+				if id and id > 0 and blessingNames[id] then
+					return id
+				end
+			end
+		end
+	end
 	if IsTank(unit) and DB.tank and blessingNames[DB.tank] then
 		return DB.tank
+	end
+	if IsHealer(unit, class) and DB.healer and blessingNames[DB.healer] then
+		return DB.healer
 	end
 	if MELEE[class] then
 		return DB.melee
@@ -562,7 +669,7 @@ function addon.BuildRoster()
 end
 
 local function ClassifyBlessing(entry)
-	local id = BlessingIdFor(entry.class, entry.unit)
+	local id = BlessingIdFor(entry.class, entry.unit, entry.pet)
 	entry.blessingId = id
 	if UnitIsDeadOrGhost(entry.unit) then
 		entry.state = "dead"
@@ -635,13 +742,27 @@ function addon.CollectProblems()
 		end
 	end
 
-	local auraName, auraRemain, auraState = ScanSelfBuff(auraNames, lastAura)
-	if auraName and auraState == "ok" then
-		lastAura = auraName
+	local assignedAura
+	if DB.mode == "advanced" and myName then
+		local a = ppAura[myName]
+		if a and a > 0 and auraNames[a] then
+			assignedAura = a
+		end
 	end
-	if auraState == "missing" or (auraRemain and auraRemain < SelfWarn()) then
-		local spell = lastAura or auraNames[1]
-		if spell then
+	if assignedAura then
+		-- Advanced mode: cue the aura the raid assigned to us specifically.
+		local spell = auraNames[assignedAura]
+		local name, remain = FindAura("player", { [spell] = true })
+		if name then
+			lastAura = name
+		end
+		local state = "ok"
+		if not name then
+			state = "missing"
+		elseif remain and remain < SelfWarn() then
+			state = "expiring"
+		end
+		if state ~= "ok" then
 			problems[#problems + 1] = {
 				priority = 2,
 				kind = "aura",
@@ -649,10 +770,31 @@ function addon.CollectProblems()
 				spell = spell,
 				icon = SpellIcon(spell),
 				label = spell,
-				state = auraState == "missing" and "missing" or "expiring",
-				remain = auraRemain,
+				state = state,
+				remain = remain,
 				count = 1,
 			}
+		end
+	else
+		local auraName, auraRemain, auraState = ScanSelfBuff(auraNames, lastAura)
+		if auraName and auraState == "ok" then
+			lastAura = auraName
+		end
+		if auraState == "missing" or (auraRemain and auraRemain < SelfWarn()) then
+			local spell = lastAura or auraNames[1]
+			if spell then
+				problems[#problems + 1] = {
+					priority = 2,
+					kind = "aura",
+					unit = "player",
+					spell = spell,
+					icon = SpellIcon(spell),
+					label = spell,
+					state = auraState == "missing" and "missing" or "expiring",
+					remain = auraRemain,
+					count = 1,
+				}
+			end
 		end
 	end
 
@@ -1341,12 +1483,652 @@ function addon.SavePipPosition()
 	addon.ApplyPosition()
 end
 
+-- Advanced mode: PLPWR wire (PallyPower-compatible) --------------
+-- Speaks the addon-message protocol of the PallyPower family. No
+-- PallyPower installation is required anywhere: we persist our own
+-- assignments, request state on group join, and broadcast our edits.
+
+local PP_PREFIX = "PLPWR"
+local PP_MAX_CLASS = 11
+
+local function PPInRaid()
+	if IsInRaid then
+		return IsInRaid()
+	end
+	return GetNumRaidMembers and GetNumRaidMembers() > 0 or false
+end
+
+local function PPInGroup()
+	if IsInGroup then
+		return IsInGroup()
+	end
+	return (GetNumRaidMembers and GetNumRaidMembers() > 0)
+		or (GetNumPartyMembers and GetNumPartyMembers() > 0) or false
+end
+
+local function PPDistribution()
+	local inInstance, instanceType = IsInInstance()
+	if inInstance and instanceType == "pvp" then
+		return "BATTLEGROUND"
+	end
+	if PPInRaid() then
+		return "RAID"
+	end
+	return "PARTY"
+end
+
+local function PPSend(msg)
+	if not SendAddonMessage then
+		return
+	end
+	pcall(SendAddonMessage, PP_PREFIX, msg, PPDistribution())
+end
+
+-- Party-leader check across client generations: UnitIsPartyLeader does
+-- not exist on Classic clients, UnitIsGroupLeader is absent on old ones.
+local function UnitLeadsParty(unit)
+	if UnitIsGroupLeader then
+		return UnitIsGroupLeader(unit) and true or false
+	end
+	if UnitIsPartyLeader then
+		return UnitIsPartyLeader(unit) and true or false
+	end
+	if GetPartyLeaderIndex then
+		local idx = GetPartyLeaderIndex()
+		if idx == 0 then
+			return unit == "player"
+		end
+		return unit == ("party" .. idx)
+	end
+	return false
+end
+
+local function IsRaidAssistant(name)
+	if PPInRaid() then
+		local count = (GetNumRaidMembers and GetNumRaidMembers())
+			or (GetNumGroupMembers and GetNumGroupMembers()) or 0
+		for i = 1, count do
+			local n, rank = GetRaidRosterInfo(i)
+			if n == name then
+				return (rank or 0) > 0
+			end
+		end
+		return false
+	end
+	if name == myName then
+		return UnitLeadsParty("player")
+	end
+	for i = 1, MAX_PARTY_MEMBERS do
+		local unit = "party" .. i
+		if UnitExists(unit) and UnitName(unit) == name then
+			return UnitLeadsParty(unit)
+		end
+	end
+	return false
+end
+
+-- May we edit this paladin's assignments? Mirrors PallyPower's CanControl:
+-- our own rows always, others only as leader/assistant or via free-assign.
+local function CanEditPaladin(name)
+	return name == myName or IsRaidAssistant(myName) or ppFree[name] or false
+end
+
+local function PPPeerCount()
+	local n = 0
+	for name in pairs(ppMirror) do
+		if name ~= myName then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+function addon.PPStatusText()
+	if not DB or DB.mode ~= "advanced" then
+		return "Simple"
+	end
+	local peers = PPPeerCount()
+	if peers > 0 then
+		return "Advanced · synced (" .. peers .. ")"
+	end
+	return "Advanced · standalone"
+end
+
+-- Aura wire IDs line up with our auraNames indices: 1 Devotion,
+-- 2 Retribution, 3 Concentration, 4 Shadow, 5 Frost, 6 Fire,
+-- 7 Sanctity (Classic only), Crusader last.
+local PP_AURA_BASE_WRATH = { 465, 7294, 19746, 19876, 19888, 19891, 32223 }
+local PP_AURA_BASE_TBC = { 465, 7294, 19746, 19876, 19888, 19891, 20218, 32223 }
+local PP_AURA_BASE_VANILLA = { 465, 7294, 19746, 19876, 19888, 19891, 20218 }
+
+local function PPAuraBase()
+	if isWrath then
+		return PP_AURA_BASE_WRATH
+	end
+	if isTBC and not isWrath then
+		return PP_AURA_BASE_TBC
+	end
+	return PP_AURA_BASE_VANILLA
+end
+
+local function PPRankOf(id)
+	local sets = { greaterRanks[id], normalRanks[id] }
+	for s = 1, 2 do
+		local rows = sets[s]
+		if rows then
+			local total = #rows
+			for idx, row in ipairs(rows) do
+				if Known(row[2]) then
+					return total - idx + 1
+				end
+			end
+		end
+	end
+	return 0
+end
+
+-- Our own skill/aura knowledge, for SELF/ASELF and for Suggest.
+-- Talent bonuses are reported as 0 — rank dominates the ordering.
+function addon.PPScanSelf()
+	if not myName then
+		return
+	end
+	local skills = {}
+	for id in pairs(blessingNames) do
+		local rank = PPRankOf(id)
+		if rank > 0 then
+			skills[id] = { rank = rank, talent = 0 }
+		end
+	end
+	ppSkills[myName] = skills
+	local auras = {}
+	for i, sid in ipairs(PPAuraBase()) do
+		if Known(sid) then
+			auras[i] = { rank = 1, talent = 0 }
+		end
+	end
+	ppAuraSkills[myName] = auras
+end
+
+local function PPSendSelf()
+	if not myName then
+		return
+	end
+	local mine = ppMirror[myName] or {}
+	local skills = ppSkills[myName] or {}
+	local parts = {}
+	for i = 1, 6 do
+		local s = skills[i]
+		if s then
+			parts[i] = math.min(s.rank, 9) .. math.min(s.talent, 9)
+		else
+			parts[i] = "nn"
+		end
+	end
+	local chars = {}
+	for i = 1, PP_MAX_CLASS do
+		local id = mine[i]
+		chars[i] = (id and id > 0) and tostring(id) or "n"
+	end
+	PPSend("SELF " .. table.concat(parts) .. "@" .. table.concat(chars))
+end
+
+local function PPSendASelf()
+	if not myName then
+		return
+	end
+	local auras = ppAuraSkills[myName] or {}
+	local base = PPAuraBase()
+	local parts = {}
+	for i = 1, #base do
+		local s = auras[i]
+		if s then
+			parts[i] = string.format("%x%x", math.min(s.rank, 15), math.min(s.talent, 15))
+		else
+			parts[i] = "nn"
+		end
+	end
+	PPSend("ASELF " .. table.concat(parts) .. "@" .. tostring(ppAura[myName] or 0))
+end
+
+local function PPWriteThrough(classID, id)
+	local ppA = _G.PallyPower_Assignments
+	if type(ppA) ~= "table" then
+		return
+	end
+	local flavor = ppFlavorActive or PPFlavorGuess()
+	if type(ppA[flavor]) ~= "table" then
+		ppA[flavor] = {}
+	end
+	if type(ppA[flavor][myName]) ~= "table" then
+		ppA[flavor][myName] = {}
+	end
+	ppA[flavor][myName][classID] = id or 0
+end
+
+local function PPWriteThroughAura(id)
+	local ppA = _G.PallyPower_AuraAssignments
+	if type(ppA) ~= "table" then
+		return
+	end
+	local flavor = ppFlavorActive or PPFlavorGuess()
+	if type(ppA[flavor]) ~= "table" then
+		ppA[flavor] = {}
+	end
+	ppA[flavor][myName] = id or 0
+end
+
+function addon.SetClassAssignment(classID, id)
+	if not classID or not myName then
+		return
+	end
+	id = (id and id > 0) and id or 0
+	DB.assign[classID] = id > 0 and id or nil
+	ppMirror[myName] = ppMirror[myName] or {}
+	ppMirror[myName][classID] = id
+	PPWriteThrough(classID, id)
+	PPSend("ASSIGN " .. myName .. " " .. classID .. " " .. id)
+	addon.RefreshAssign()
+	addon.QueueScan()
+end
+
+local function PPAdoptAssignment(name, classID, id)
+	ppMirror[name] = ppMirror[name] or {}
+	ppMirror[name][classID] = id
+	if name == myName then
+		DB.assign[classID] = id > 0 and id or nil
+		PPWriteThrough(classID, id)
+	end
+end
+
+function addon:CHAT_MSG_ADDON(prefix, message, distribution, sender)
+	if prefix ~= PP_PREFIX or type(message) ~= "string" then
+		return
+	end
+	if distribution ~= "PARTY" and distribution ~= "RAID" and distribution ~= "BATTLEGROUND" then
+		return
+	end
+	if not DB or DB.mode ~= "advanced" or not myName or sender == myName then
+		return
+	end
+
+	local changed = false
+
+	if message == "REQ" then
+		if enabled then
+			PPSendSelf()
+			PPSendASelf()
+		end
+		return
+	end
+
+	if message:find("^SELF") then
+		local numbers, assign = message:match("^SELF ([0-9n]*)@([0-9n]*)")
+		if assign then
+			ppMirror[sender] = ppMirror[sender] or {}
+			ppNormal[sender] = {}
+			for i = 1, PP_MAX_CLASS do
+				local c = assign:sub(i, i)
+				local id = (c ~= "" and c ~= "n") and (c + 0) or 0
+				ppMirror[sender][i] = id
+				if sender == myName then
+					DB.assign[i] = id > 0 and id or nil
+				end
+			end
+			changed = true
+		end
+		-- Skill section: two chars per blessing (rank, talent), "nn" unknown.
+		if numbers then
+			ppSkills[sender] = {}
+			for i = 1, 6 do
+				local r = numbers:sub((i - 1) * 2 + 1, (i - 1) * 2 + 1)
+				local t = numbers:sub((i - 1) * 2 + 2, (i - 1) * 2 + 2)
+				if r ~= "n" and r ~= "" then
+					ppSkills[sender][i] = { rank = tonumber(r) or 0, talent = tonumber(t) or 0 }
+				end
+			end
+		end
+	end
+
+	if message:find("^ASELF") then
+		local numbers, assign = message:match("^ASELF ([0-9a-fn]*)@([0-9n]*)")
+		if numbers then
+			ppAuraSkills[sender] = {}
+			for i = 1, 8 do
+				local r = numbers:sub((i - 1) * 2 + 1, (i - 1) * 2 + 1)
+				local t = numbers:sub((i - 1) * 2 + 2, (i - 1) * 2 + 2)
+				if r ~= "n" and r ~= "" then
+					ppAuraSkills[sender][i] = { rank = tonumber(r, 16) or 0, talent = tonumber(t, 16) or 0 }
+				end
+			end
+		end
+		if assign and assign ~= "" and assign ~= "n" then
+			ppAura[sender] = assign + 0
+			if sender == myName then
+				PPWriteThroughAura(assign + 0)
+			end
+			changed = true
+		end
+	end
+
+	local aName, aAura = message:match("^AASSIGN (%S+) (%d+)")
+	if aName then
+		if aName == sender or IsRaidAssistant(sender) or ppFree[aName] then
+			ppAura[aName] = aAura + 0
+			if aName == myName then
+				PPWriteThroughAura(aAura + 0)
+			end
+			changed = true
+		end
+	end
+
+	local name, class, skill = message:match("^ASSIGN (%S+) (%d+) (%d+)")
+	if name then
+		class, skill = class + 0, skill + 0
+		if name == sender or IsRaidAssistant(sender) or ppFree[name] then
+			PPAdoptAssignment(name, class, skill)
+			changed = true
+		end
+	end
+
+	name, skill = message:match("^MASSIGN (%S+) (%d+)")
+	if name then
+		skill = skill + 0
+		if name == sender or IsRaidAssistant(sender) or ppFree[name] then
+			for i = 1, PP_MAX_CLASS do
+				PPAdoptAssignment(name, i, skill)
+			end
+			changed = true
+		end
+	end
+
+	if message:find("^NASSIGN") then
+		for pname, classID, tname, id in message:sub(9):gmatch("([^@%s]+) (%d+) ([^@%s]+) (%d+)") do
+			if pname == sender or IsRaidAssistant(sender) or ppFree[pname] then
+				ppNormal[pname] = ppNormal[pname] or {}
+				classID, id = classID + 0, id + 0
+				ppNormal[pname][classID] = ppNormal[pname][classID] or {}
+				ppNormal[pname][classID][tname] = id > 0 and id or nil
+				changed = true
+			end
+		end
+	end
+
+	if message == "FREEASSIGN YES" then
+		ppFree[sender] = true
+	elseif message == "FREEASSIGN NO" then
+		ppFree[sender] = false
+	end
+
+	if message == "CLEAR" and IsRaidAssistant(sender) then
+		ppMirror = {}
+		ppNormal = {}
+		ppAura = {}
+		DB.assign = {}
+		changed = true
+	end
+
+	if changed then
+		addon.RefreshAssign()
+		addon.QueueScan()
+	end
+end
+
+-- Seed our own assignments: our SavedVariables first, then the live raid
+-- state of a local PallyPower if one is loaded (it is fresher).
+function addon.PPSeed()
+	if not myName then
+		return
+	end
+	ppMirror[myName] = ppMirror[myName] or {}
+	for classID, id in pairs(DB.assign or {}) do
+		if type(classID) == "number" and type(id) == "number" and id > 0 then
+			ppMirror[myName][classID] = id
+		end
+	end
+	local ppA = _G.PallyPower_Assignments
+	if type(ppA) ~= "table" then
+		return
+	end
+	local bestFlavor, bestCount
+	for _, flavor in ipairs({ "Wrath", "TBC", "Vanilla" }) do
+		local sub = ppA[flavor]
+		if type(sub) == "table" and type(sub[myName]) == "table" then
+			-- Any row for us marks the live flavor, even if all zeros,
+			-- so write-through targets the right subtable later.
+			ppFlavorActive = ppFlavorActive or flavor
+			local count = 0
+			for _, id in pairs(sub[myName]) do
+				if type(id) == "number" and id > 0 then
+					count = count + 1
+				end
+			end
+			if count > (bestCount or 0) then
+				bestFlavor, bestCount = flavor, count
+			end
+		end
+	end
+	if bestFlavor then
+		ppFlavorActive = bestFlavor
+		for classID, id in pairs(ppA[bestFlavor][myName]) do
+			if type(classID) == "number" and type(id) == "number" and id > 0 then
+				ppMirror[myName][classID] = id
+				DB.assign[classID] = id
+			end
+		end
+	end
+end
+
+function addon.PPRequestState()
+	if DB and DB.mode == "advanced" and PPInGroup() then
+		PPSend("REQ")
+	end
+end
+
+-- Suggest ---------------------------------------------------------
+-- Faithful port of PallyPower's AutoAssign: per-paladin-count blessing
+-- templates, best-skill paladin per blessing per class, then auras by
+-- precedence (devotion, concentration, retribution, shadow, frost, fire).
+
+local PP_TEMPLATES = {
+	Vanilla = {
+		[1] = { [1]={4}, [2]={4}, [3]={3,1}, [4]={3,1}, [5]={3,2}, [6]={4}, [7]={4}, [8]={4}, [9]={3,2} },
+		[2] = { [1]={4,3,2}, [2]={4,3,2}, [3]={1,3,4}, [4]={1,3,4}, [5]={1,3,2}, [6]={4,3,2}, [7]={4,3,1}, [8]={4,3,1}, [9]={2,3,1} },
+		[3] = { [1]={4,2,3,5,6}, [2]={4,2,3,5,6}, [3]={1,4,3,5,6}, [4]={2,4,3,1}, [5]={1,2,3,4}, [6]={2,4,3,1}, [7]={1,4,3,5,6}, [8]={1,4,3,5,6}, [9]={2,1,3,4} },
+		[4] = { [1]={2,4,3,5,6}, [2]={2,4,3,5,6}, [3]={1,4,3,5,6}, [4]={1,2,4,3,5,6}, [5]={1,2,4,3,5,6}, [6]={2,1,4,3,5,6}, [7]={1,4,3,5,6}, [8]={1,4,3,5,6}, [9]={2,1,4,3,5,6} },
+	},
+	TBC = {
+		[1] = { [1]={4}, [2]={4}, [3]={3,1}, [4]={3,1}, [5]={3,2}, [6]={4}, [7]={4}, [8]={4}, [9]={4}, [10]={3,2} },
+		[2] = { [1]={4,3,2}, [2]={4,3,2}, [3]={1,3,4}, [4]={1,3,4}, [5]={1,3,2}, [6]={4,3,2}, [7]={4,3,1}, [8]={4,3,1}, [9]={1,3,4}, [10]={2,3,1} },
+		[3] = { [1]={4,2,3,5,6}, [2]={4,2,3,5,6}, [3]={1,4,3,5,6}, [4]={2,4,3,1}, [5]={1,2,3,4}, [6]={2,4,3,1}, [7]={1,4,3,5,6}, [8]={1,4,3,5,6}, [9]={2,4,3,1}, [10]={2,1,3,4} },
+		[4] = { [1]={2,4,3,5,6}, [2]={2,4,3,5,6}, [3]={1,4,3,5,6}, [4]={1,2,4,3,5,6}, [5]={1,2,4,3,5,6}, [6]={2,1,4,3,5,6}, [7]={1,4,3,5,6}, [8]={1,4,3,5,6}, [9]={1,2,4,3,5,6}, [10]={2,1,4,3,5,6} },
+	},
+	Wrath = {
+		[1] = { [1]={3}, [2]={3}, [3]={3}, [4]={3}, [5]={3}, [6]={3}, [7]={3}, [8]={3}, [9]={3}, [10]={3}, [11]={3} },
+		[2] = { [1]={2,3}, [2]={2,3}, [3]={1,3}, [4]={1,3}, [5]={1,3}, [6]={2,3}, [7]={1,3}, [8]={1,3}, [9]={1,3}, [10]={2,3}, [11]={2,3} },
+		[3] = { [1]={2,4,3}, [2]={2,4,3}, [3]={1,4,3}, [4]={1,2,3}, [5]={1,2,3}, [6]={2,1,3}, [7]={1,4,3}, [8]={1,4,3}, [9]={1,2,3}, [10]={2,4,3}, [11]={2,1,3} },
+		[4] = { [1]={2,4,3}, [2]={2,4,3}, [3]={1,4,3}, [4]={1,2,4,3}, [5]={1,2,4,3}, [6]={2,1,4,3}, [7]={1,4,3}, [8]={1,4,3}, [9]={1,2,4,3}, [10]={2,4,3}, [11]={2,1,4,3} },
+	},
+}
+local PP_AURA_PRECEDENCE = { 1, 3, 2, 4, 5, 6 }
+
+local function PPSkillOf(name, blessingID)
+	local info = ppSkills[name] and ppSkills[name][blessingID]
+	if not info or (info.rank or 0) == 0 then
+		return 0
+	end
+	if blessingID == 1 then
+		return info.rank + (info.talent or 0) / 12
+	end
+	if blessingID == 2 then
+		return info.rank + (info.talent or 0) / 10
+	end
+	return info.rank
+end
+
+function addon.PPPaladinList()
+	addon.BuildRoster()
+	local seen, list = {}, {}
+	if myName then
+		list[1] = myName
+		seen[myName] = true
+	end
+	for _, entry in ipairs(roster) do
+		if entry.class == "PALADIN" and not entry.pet and not entry.outsider and not seen[entry.name] then
+			seen[entry.name] = true
+			list[#list + 1] = entry.name
+		end
+	end
+	-- Paladins heard over the wire but missing from our roster scan
+	-- (only while they are still actually in the group).
+	local units = PPInRaid() and raidUnits or partyUnits
+	for name in pairs(ppSkills) do
+		if not seen[name] then
+			local inGroup = false
+			for _, unit in ipairs(units) do
+				if UnitExists(unit) and UnitName(unit) == name then
+					inGroup = true
+					break
+				end
+			end
+			if inGroup then
+				seen[name] = true
+				list[#list + 1] = name
+			end
+		end
+	end
+	table.sort(list, function(a, b)
+		if a == myName then
+			return true
+		end
+		if b == myName then
+			return false
+		end
+		return a < b
+	end)
+	return list
+end
+
+local function PPPresentClasses()
+	local tbl = PPClassTable()
+	local present = {}
+	local units = PPInRaid() and raidUnits or partyUnits
+	for _, unit in ipairs(units) do
+		if UnitExists(unit) then
+			local isPet = unit:find("pet") and true or false
+			local id
+			if isPet then
+				id = tbl.PET
+			else
+				local _, class = UnitClass(unit)
+				id = class and tbl[class]
+			end
+			if id then
+				present[id] = true
+			end
+		end
+	end
+	return present
+end
+
+function addon.SuggestAssignments()
+	if InCombatLockdown() or not myName then
+		return false
+	end
+	if PPInGroup() and not IsRaidAssistant(myName) then
+		return false
+	end
+
+	-- Like PallyPower, only synced paladins (skill info known) take part.
+	local pallys = {}
+	for _, name in ipairs(addon.PPPaladinList()) do
+		if ppSkills[name] then
+			pallys[#pallys + 1] = name
+		end
+	end
+	if #pallys == 0 then
+		return false, "nosync"
+	end
+
+	-- Clean slate, then apply and broadcast like PallyPower's AutoAssign.
+	if PPInGroup() then
+		PPSend("CLEAR")
+	end
+	ppMirror, ppNormal, ppAura = {}, {}, {}
+	DB.assign = {}
+
+	local flavor = PPFlavorGuess()
+	local pc = math.min(#pallys, 4)
+	local template = PP_TEMPLATES[flavor] and PP_TEMPLATES[flavor][pc]
+	if template then
+		local present = PPPresentClasses()
+		for classID = 1, PP_MAX_CLASS do
+			local prio = present[classID] and template[classID]
+			if prio then
+				local used = {}
+				for _, blessing in ipairs(prio) do
+					local best, bestSkill
+					for _, name in ipairs(pallys) do
+						if not used[name] then
+							local skill = PPSkillOf(name, blessing)
+							if skill > 0 and (not bestSkill or skill > bestSkill) then
+								best, bestSkill = name, skill
+							end
+						end
+					end
+					if best then
+						used[best] = true
+						ppMirror[best] = ppMirror[best] or {}
+						ppMirror[best][classID] = blessing
+						if best == myName then
+							DB.assign[classID] = blessing
+							PPWriteThrough(classID, blessing)
+						end
+						PPSend("ASSIGN " .. best .. " " .. classID .. " " .. blessing)
+					end
+				end
+			end
+		end
+	end
+
+	local auraPallys = {}
+	for _, name in ipairs(pallys) do
+		auraPallys[#auraPallys + 1] = name
+	end
+	for _, auraID in ipairs(PP_AURA_PRECEDENCE) do
+		local assignee, bestRank, bestTalent = nil, 0, 0
+		for _, name in ipairs(auraPallys) do
+			local info = ppAuraSkills[name] and ppAuraSkills[name][auraID]
+			if info and info.rank >= bestRank and info.talent >= bestTalent then
+				assignee, bestRank, bestTalent = name, info.rank, info.talent
+			end
+		end
+		if assignee then
+			for i = #auraPallys, 1, -1 do
+				if auraPallys[i] == assignee then
+					table.remove(auraPallys, i)
+				end
+			end
+			ppAura[assignee] = auraID
+			if assignee == myName then
+				PPWriteThroughAura(auraID)
+			end
+			PPSend("AASSIGN " .. assignee .. " " .. auraID)
+		end
+	end
+
+	addon.RefreshAssign()
+	addon.QueueScan()
+	return true
+end
+
 -- Setup UI (dark gamepad panel) ----------------------------------
 
 local ROW_H = 30
 local ROW_GAP = 3
 local PANEL_W = 360
 local setupButtons = {}
+local setupLayout = {}   -- ordered headers/rows for the relayout pass
 local setupCursorY = 0
 
 local GOLD = { 0.95, 0.78, 0.28 }
@@ -1371,6 +2153,8 @@ local TOGGLE_ICONS = {
 	locked = "Interface\\Icons\\INV_Misc_Key_03",
 	reset = "Interface\\Icons\\INV_Misc_Map_01",
 	close = "Interface\\Icons\\Spell_Holy_HolyBolt",
+	mode = "Interface\\Icons\\Spell_Magic_GreaterBlessingofKings",
+	assign = "Interface\\Icons\\Spell_Holy_PrayerOfHealing02",
 }
 
 local function BlessingList()
@@ -1403,6 +2187,7 @@ local function CycleBlessing(key)
 	end
 	DB[key] = list[idx].id
 	addon.RefreshSetup()
+	addon.RefreshAssign()
 	addon.QueueScan()
 end
 
@@ -1440,6 +2225,7 @@ local function MakeHeader(parent, text)
 	line:SetPoint("TOPRIGHT", -16, setupCursorY + 3)
 	line:SetColorTexture(GOLD[1], GOLD[2], GOLD[3], 0.22)
 	setupCursorY = setupCursorY - 4
+	setupLayout[#setupLayout + 1] = { type = "header", label = label, line = line }
 end
 
 local function PaintFocus(btn, on)
@@ -1518,6 +2304,16 @@ local function MakeRow(parent, index, kind, key, title, col, role)
 			end
 			addon.RefreshSetup()
 			addon.QueueScan()
+		elseif kind == "mode" then
+			DB.mode = (DB.mode == "advanced") and "simple" or "advanced"
+			if DB.mode == "advanced" then
+				addon.PPSeed()
+				addon.PPRequestState()
+			end
+			addon.RefreshSetup()
+			addon.QueueScan()
+		elseif kind == "assign" then
+			addon.ToggleAssign()
 		elseif kind == "reset" then
 			DB.point, DB.relPoint, DB.x, DB.y = "CENTER", "CENTER", 180, -40
 			addon.ApplyPosition()
@@ -1537,6 +2333,7 @@ local function MakeRow(parent, index, kind, key, title, col, role)
 	end
 	if role ~= "tail" then
 		setupControls[key or ("row" .. index)] = btn
+		setupLayout[#setupLayout + 1] = { type = "row", btn = btn, x = x, col = col }
 	end
 	setupButtons[#setupButtons + 1] = btn
 	return btn
@@ -1549,6 +2346,9 @@ local function MakeSpanRow(parent, leadIndex, tailIndex, kind, key, title)
 	local lead = MakeRow(parent, leadIndex, kind, key, title, 1, "lead")
 	local tail = MakeRow(parent, tailIndex, kind, key, title, 2, "tail")
 	lead.pair, tail.pair = tail, lead
+	-- Merge into one layout row spanning both columns.
+	local item = setupLayout[#setupLayout]
+	item.btn, item.lead, item.tail = nil, lead, tail
 	return lead, tail
 end
 
@@ -1565,21 +2365,52 @@ function addon.SetupConsolePort()
 			if PallyCueSetupDim then
 				PallyCueSetupDim:Show()
 			end
-			ConsolePort:AddInterfaceCursorFrame(frame)
-			local first = setupButtons[1]
-			if first then
-				if ConsolePort.SetCursorNode then
-					ConsolePort:SetCursorNode(first, nil, true)
-				elseif ConsolePort.SetCursorNodeIfActive then
-					ConsolePort:SetCursorNodeIfActive(first)
+			-- pcall: a ConsolePort error must never abort the Show().
+			local ok, err = pcall(function()
+				ConsolePort:AddInterfaceCursorFrame(frame)
+				local first = addon.SetupFirstButton()
+				if first then
+					if ConsolePort.SetCursorNode then
+						ConsolePort:SetCursorNode(first, nil, true)
+					elseif ConsolePort.SetCursorNodeIfActive then
+						ConsolePort:SetCursorNodeIfActive(first)
+					end
 				end
+			end)
+			if not ok then
+				print("[PallyCue] ConsolePort setup hook error:", err)
 			end
 		end)
 		f:HookScript("OnHide", function(frame)
 			if PallyCueSetupDim then
 				PallyCueSetupDim:Hide()
 			end
-			ConsolePort:RemoveInterfaceCursorFrame(frame)
+			pcall(ConsolePort.RemoveInterfaceCursorFrame, ConsolePort, frame)
+		end)
+	end
+
+	-- Assignments panel hooks (advanced mode)
+	local fa = PallyCueAssign
+	if fa and not fa.cpHooked then
+		fa.cpHooked = true
+		fa:HookScript("OnShow", function(frame)
+			local ok, err = pcall(function()
+				ConsolePort:AddInterfaceCursorFrame(frame)
+				local first = addon.AssignFirstButton()
+				if first then
+					if ConsolePort.SetCursorNode then
+						ConsolePort:SetCursorNode(first, nil, true)
+					elseif ConsolePort.SetCursorNodeIfActive then
+						ConsolePort:SetCursorNodeIfActive(first)
+					end
+				end
+			end)
+			if not ok then
+				print("[PallyCue] ConsolePort assign hook error:", err)
+			end
+		end)
+		fa:HookScript("OnHide", function(frame)
+			pcall(ConsolePort.RemoveInterfaceCursorFrame, ConsolePort, frame)
 		end)
 	end
 
@@ -1598,6 +2429,7 @@ function addon.BuildSetup()
 	f:SetSize(PANEL_W, 380)
 	f:SetFrameLevel(20)
 	wipe(setupButtons)
+	wipe(setupLayout)
 	setupCursorY = 0
 
 	if not f.CloseButton then
@@ -1673,10 +2505,18 @@ function addon.BuildSetup()
 	sub:SetText("Blessing setup")
 
 	setupCursorY = -36
+
+	-- Blessings section first; its content depends on the mode (set via
+	-- visibility below): Simple shows the category rows, Advanced shows
+	-- the entry into the full assignment UI. Mode lives right under it.
+	-- Span rows only: ConsolePort's directional nav treats a full-width
+	-- row as sideways when arriving from a half-width node.
+	-- One BLESSINGS section: the Mode row, and the Assignments entry that
+	-- always opens the second window — simple blessings in Simple mode,
+	-- the full assignment UI in Advanced mode.
 	MakeHeader(f, "BLESSINGS")
-	MakeRow(f, 1, "cycle", "melee", "Melee", 0)
-	MakeRow(f, 2, "cycle", "caster", "Caster", 0)
-	MakeRow(f, 3, "cycle", "tank", "Tank", 0)
+	MakeSpanRow(f, 22, 23, "mode", "mode", "Mode")
+	MakeSpanRow(f, 24, 25, "assign", "assign", "Assignments")
 
 	MakeHeader(f, "OPTIONS")
 	MakeSpanRow(f, 14, 16, "warn", "selfWarn", "Self warn")
@@ -1686,8 +2526,8 @@ function addon.BuildSetup()
 	MakeRow(f, 7, "toggle", "sound", "Sound", 2)
 	MakeRow(f, 8, "toggle", "watchPets", "Watch pets", 1)
 	MakeRow(f, 9, "toggle", "centerText", "Center text", 2)
-	MakeSpanRow(f, 18, 19, "toggle", "watchOutsiders", "Watch target")
-	MakeSpanRow(f, 13, 17, "toggle", "tankAggro", "Tank aggro")
+	MakeRow(f, 18, "toggle", "watchOutsiders", "Watch target", 1)
+	MakeRow(f, 13, "toggle", "tankAggro", "Tank aggro", 2)
 
 	MakeHeader(f, "HUD")
 	MakeSpanRow(f, 20, 21, "toggle", "showHud", "Show HUD")
@@ -1699,10 +2539,66 @@ function addon.BuildSetup()
 	local hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	hint:SetPoint("TOP", 0, setupCursorY)
 	hint:SetText("D-pad  ·  A change  ·  B close")
+	f.hintText = hint
 
 	f:SetHeight(24 - setupCursorY)
 
 	addon.SetupConsolePort()
+end
+
+-- Reposition rows top-to-bottom so hidden rows leave no gaps. Half-width
+-- rows created as col 1 + col 2 pairs share one visual line.
+local function LayoutSetup()
+	local f = PallyCueSetup
+	local y = -36
+	local i = 1
+	while i <= #setupLayout do
+		local item = setupLayout[i]
+		if item.type == "header" then
+			item.label:ClearAllPoints()
+			item.label:SetPoint("TOPLEFT", 16, y)
+			item.line:ClearAllPoints()
+			item.line:SetPoint("TOPLEFT", 16, y - 11)
+			item.line:SetPoint("TOPRIGHT", -16, y - 11)
+			y = y - 18
+		elseif item.lead then
+			-- Span row: two halves, one line.
+			item.lead:ClearAllPoints()
+			item.lead:SetPoint("TOPLEFT", 16, y)
+			item.tail:ClearAllPoints()
+			item.tail:SetPoint("TOPLEFT", 184, y)
+			y = y - ROW_H - ROW_GAP
+		elseif item.col == 1 and setupLayout[i + 1] and setupLayout[i + 1].col == 2 then
+			-- Paired half-width rows share one line.
+			local other = setupLayout[i + 1]
+			item.btn:ClearAllPoints()
+			item.btn:SetPoint("TOPLEFT", 16, y)
+			other.btn:ClearAllPoints()
+			other.btn:SetPoint("TOPLEFT", 184, y)
+			y = y - ROW_H - ROW_GAP
+			i = i + 1
+		else
+			item.btn:ClearAllPoints()
+			item.btn:SetPoint("TOPLEFT", item.x, y)
+			y = y - ROW_H - ROW_GAP
+		end
+		i = i + 1
+	end
+	y = y - 6
+	if f.hintText then
+		f.hintText:ClearAllPoints()
+		f.hintText:SetPoint("TOP", 0, y)
+	end
+	f:SetHeight(24 - y)
+end
+
+function addon.SetupFirstButton()
+	for _, btn in ipairs(setupButtons) do
+		if btn:IsShown() then
+			return btn
+		end
+	end
+	return setupButtons[1]
 end
 
 function addon.RefreshSetup()
@@ -1728,6 +2624,16 @@ function addon.RefreshSetup()
 			btn.value:SetText((tail or not lead) and (on and "ON" or "OFF") or "")
 			btn.value:SetTextColor(unpack(on and ONCOL or OFFCOL))
 			btn.icon:SetTexture(TOGGLE_ICONS[btn.key] or "Interface\\Icons\\INV_Misc_QuestionMark")
+		elseif btn.kind == "mode" then
+			btn.label:SetText(tail and "" or btn.title)
+			btn.value:SetText((tail or not lead) and addon.PPStatusText() or "")
+			btn.value:SetTextColor(unpack(DB.mode == "advanced" and ONCOL or OFFCOL))
+			btn.icon:SetTexture(TOGGLE_ICONS.mode)
+		elseif btn.kind == "assign" then
+			btn.label:SetText(tail and "" or btn.title)
+			btn.value:SetText((tail or not lead) and "Open" or "")
+			btn.value:SetTextColor(unpack(GOLD))
+			btn.icon:SetTexture(TOGGLE_ICONS.assign)
 		elseif btn.kind == "reset" then
 			btn.label:SetText(tail and "" or "Reset HUD")
 			btn.value:SetText("")
@@ -1741,6 +2647,7 @@ function addon.RefreshSetup()
 			btn.icon:Hide()
 		end
 	end
+	LayoutSetup()
 end
 
 function addon.ToggleSetup()
@@ -1748,8 +2655,516 @@ function addon.ToggleSetup()
 	if PallyCueSetup:IsShown() then
 		PallyCueSetup:Hide()
 	else
+		PallyCueAssign:Hide()
 		addon.RefreshSetup()
 		PallyCueSetup:Show()
+		if PallyCueSetupDim then
+			PallyCueSetupDim:Show()
+		end
+		addon.SetupConsolePort()
+	end
+end
+
+-- Assignments menu (advanced mode) -------------------------------
+-- Pad-native replacement for the PallyPower grid. One paladin per page
+-- (a list, never a grid): cycle blessings per class, broadcast live.
+-- Leaders also edit other paladins' pages and run Suggest, a faithful
+-- port of PallyPower's AutoAssign. Works standalone.
+
+local assignRows = {}    -- [classID] = { btn, count }
+local assignSimpleRows = {} -- mode "simple": category blessing rows
+local assignBuilt = false
+local assignCursorY = 0
+local assignSub
+local assignStatus
+local assignHint
+local assignPallyRow
+local assignSuggestRow
+local assignPallys = {}  -- ordered paladin names for the page switcher
+local assignPage = 1
+
+local function AssignReverseTable()
+	local reverse = {}
+	for token, id in pairs(PPClassTable()) do
+		reverse[id] = token
+	end
+	return reverse
+end
+
+local function AssignClassLabel(classID)
+	local token = AssignReverseTable()[classID]
+	if token == "PET" then
+		return "Pets"
+	end
+	if token and LOCALIZED_CLASS_NAMES_MALE then
+		return LOCALIZED_CLASS_NAMES_MALE[token] or token
+	end
+	return "Class " .. tostring(classID)
+end
+
+local function AssignClassColor(classID)
+	local token = AssignReverseTable()[classID]
+	local c = token and RAID_CLASS_COLORS and RAID_CLASS_COLORS[token]
+	if c then
+		return { c.r, c.g, c.b }
+	end
+	return { 0.55, 0.55, 0.55 }
+end
+
+local function AssignCurrentPally()
+	return assignPallys[assignPage] or myName
+end
+
+local function AssignCanLead()
+	return (not PPInGroup()) or IsRaidAssistant(myName) or false
+end
+
+-- Editing another paladin's rows: mirror + broadcast only (their own
+-- addon is the source of truth for them); self goes through
+-- SetClassAssignment, which also persists and writes through.
+function addon.SetPaladinAssignment(pally, classID, id)
+	if not pally or not classID then
+		return
+	end
+	if pally == myName then
+		return addon.SetClassAssignment(classID, id)
+	end
+	if InCombatLockdown() or not CanEditPaladin(pally) then
+		return
+	end
+	id = (id and id > 0) and id or 0
+	ppMirror[pally] = ppMirror[pally] or {}
+	ppMirror[pally][classID] = id
+	PPSend("ASSIGN " .. pally .. " " .. classID .. " " .. id)
+	addon.RefreshAssign()
+	addon.QueueScan()
+end
+
+local function CycleAssignmentFor(pally, classID)
+	if InCombatLockdown() or not pally then
+		return
+	end
+	if not CanEditPaladin(pally) then
+		return
+	end
+	-- Only offer blessings this paladin can cast (when synced);
+	-- unknown paladins get the full list, optimistic but harmless.
+	local skills = ppSkills[pally]
+	local order = { 0 }
+	for _, v in ipairs(BlessingList()) do
+		if not skills or (skills[v.id] and skills[v.id].rank > 0) then
+			order[#order + 1] = v.id
+		end
+	end
+	local cur = (ppMirror[pally] or {})[classID] or 0
+	local idx = 1
+	for i, id in ipairs(order) do
+		if id == cur then
+			idx = i
+			break
+		end
+	end
+	idx = idx + 1
+	if idx > #order then
+		idx = 1
+	end
+	if pally == myName then
+		addon.SetClassAssignment(classID, order[idx])
+	else
+		addon.SetPaladinAssignment(pally, classID, order[idx])
+	end
+end
+
+local function CycleAssignPage()
+	if #assignPallys == 0 then
+		return
+	end
+	assignPage = assignPage % #assignPallys + 1
+	addon.BuildAssign()
+	addon.RefreshAssign()
+end
+
+local function AssignGoBack()
+	PallyCueAssign:Hide()
+	addon.ToggleSetup()
+end
+
+local function NewAssignButton(parent, name)
+	local btn = CreateFrame("Button", name, parent)
+	btn:SetSize(PANEL_W - 32, ROW_H)
+	btn:EnableMouse(true)
+	btn:RegisterForClicks("AnyUp")
+
+	btn.bg = btn:CreateTexture(nil, "BACKGROUND")
+	btn.bg:SetAllPoints()
+	Paint(btn.bg, ROW_IDLE)
+
+	btn.accent = btn:CreateTexture(nil, "BORDER")
+	btn.accent:SetWidth(3)
+	btn.accent:SetPoint("TOPLEFT")
+	btn.accent:SetPoint("BOTTOMLEFT")
+	btn.accent:SetColorTexture(GOLD[1], GOLD[2], GOLD[3], 0.9)
+
+	btn.icon = btn:CreateTexture(nil, "ARTWORK")
+	btn.icon:SetSize(22, 22)
+	btn.icon:SetPoint("LEFT", 8, 0)
+	btn.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+	btn.label = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	btn.label:SetPoint("LEFT", btn.icon, "RIGHT", 8, 0)
+	btn.label:SetPoint("RIGHT", -140, 0)
+	btn.label:SetJustifyH("LEFT")
+
+	btn.value = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	btn.value:SetPoint("RIGHT", -10, 0)
+	btn.value:SetJustifyH("RIGHT")
+
+	btn:SetScript("OnEnter", function(self)
+		Paint(self.bg, ROW_HOVER)
+	end)
+	btn:SetScript("OnLeave", function(self)
+		Paint(self.bg, ROW_IDLE)
+	end)
+	-- ConsolePort cancel (B) goes back, same as the Back row.
+	btn.OnCancelClick = AssignGoBack
+	return btn
+end
+
+local function MakeAssignRow(parent, classID)
+	local btn = NewAssignButton(parent, "PallyCueAssignBtn" .. classID)
+	btn.accent:SetColorTexture(unpack(AssignClassColor(classID)))
+	btn.label:SetText(AssignClassLabel(classID))
+	btn.classID = classID
+	btn:SetScript("OnClick", function()
+		CycleAssignmentFor(AssignCurrentPally(), classID)
+	end)
+	return btn
+end
+
+function addon.BuildAssign()
+	local f = PallyCueAssign
+
+	if not assignBuilt then
+		assignBuilt = true
+
+		-- Same chrome as the setup panel: dark bg, gold strokes, title.
+		local bg = f:CreateTexture(nil, "BACKGROUND")
+		bg:SetAllPoints()
+		bg:SetColorTexture(0.08, 0.08, 0.10, 0.97)
+
+		local function Stroke(p1, p2, w, h)
+			local t = f:CreateTexture(nil, "BORDER")
+			t:SetColorTexture(GOLD[1], GOLD[2], GOLD[3], 0.75)
+			t:SetPoint(p1)
+			t:SetPoint(p2)
+			if w then
+				t:SetWidth(w)
+			end
+			if h then
+				t:SetHeight(h)
+			end
+		end
+		Stroke("TOPLEFT", "TOPRIGHT", nil, 2)
+		Stroke("BOTTOMLEFT", "BOTTOMRIGHT", nil, 1)
+		Stroke("TOPLEFT", "BOTTOMLEFT", 1, nil)
+		Stroke("TOPRIGHT", "BOTTOMRIGHT", 1, nil)
+
+		local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+		title:SetPoint("TOP", 0, -10)
+		title:SetText("PallyCue")
+		title:SetTextColor(unpack(GOLD))
+
+		assignSub = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+		assignSub:SetPoint("TOP", title, "BOTTOM", 0, 0)
+		assignSub:SetText("Raid assignments")
+
+		assignStatus = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+		assignStatus:SetPoint("TOPRIGHT", -34, -12)
+		assignStatus:SetJustifyH("RIGHT")
+
+		if not f.CloseButton then
+			local close = CreateFrame("Button", "PallyCueAssignCloseButton", f)
+			close:SetSize(22, 22)
+			close:SetPoint("TOPRIGHT", -8, -8)
+			close:EnableMouse(true)
+			close:RegisterForClicks("AnyUp")
+			close.bg = close:CreateTexture(nil, "BACKGROUND")
+			close.bg:SetAllPoints()
+			close.bg:SetColorTexture(1, 1, 1, 0.06)
+			close.label = close:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+			close.label:SetPoint("CENTER", 0, 1)
+			close.label:SetText("X")
+			close.label:SetTextColor(unpack(GOLD))
+			close:SetScript("OnEnter", function(self)
+				self.bg:SetColorTexture(GOLD[1], GOLD[2], GOLD[3], 0.22)
+				self.label:SetTextColor(1, 1, 1)
+			end)
+			close:SetScript("OnLeave", function(self)
+				self.bg:SetColorTexture(1, 1, 1, 0.06)
+				self.label:SetTextColor(unpack(GOLD))
+			end)
+			close:SetScript("OnClick", AssignGoBack)
+			close.OnCancelClick = AssignGoBack
+			f.CloseButton = close
+		end
+
+		-- Back control in the header, matching the X button's style.
+		if not f.BackButton then
+			local back = CreateFrame("Button", "PallyCueAssignBackButton", f)
+			back:SetSize(22, 22)
+			back:SetPoint("TOPLEFT", 8, -8)
+			back:EnableMouse(true)
+			back:RegisterForClicks("AnyUp")
+			back.bg = back:CreateTexture(nil, "BACKGROUND")
+			back.bg:SetAllPoints()
+			back.bg:SetColorTexture(1, 1, 1, 0.06)
+			back.label = back:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+			back.label:SetPoint("CENTER", 0, 1)
+			back.label:SetText("<")
+			back.label:SetTextColor(unpack(GOLD))
+			back:SetScript("OnEnter", function(self)
+				self.bg:SetColorTexture(GOLD[1], GOLD[2], GOLD[3], 0.22)
+				self.label:SetTextColor(1, 1, 1)
+			end)
+			back:SetScript("OnLeave", function(self)
+				self.bg:SetColorTexture(1, 1, 1, 0.06)
+				self.label:SetTextColor(unpack(GOLD))
+			end)
+			back:SetScript("OnClick", AssignGoBack)
+			back.OnCancelClick = AssignGoBack
+			f.BackButton = back
+		end
+
+		-- If the panel disappears without going through Back (Esc), take
+		-- the dim layer down with it unless setup is showing.
+		f:HookScript("OnHide", function()
+			if PallyCueSetupDim and not PallyCueSetup:IsShown() then
+				PallyCueSetupDim:Hide()
+			end
+		end)
+
+		assignPallyRow = NewAssignButton(f, "PallyCueAssignPally")
+		assignPallyRow.icon:SetTexture(TOGGLE_ICONS.mode)
+		assignPallyRow.label:SetText("Paladin")
+		assignPallyRow:SetScript("OnClick", CycleAssignPage)
+
+		assignSuggestRow = NewAssignButton(f, "PallyCueAssignSuggest")
+		assignSuggestRow.icon:SetTexture(TOGGLE_ICONS.assign)
+		assignSuggestRow.label:SetText("Suggest assignments")
+		assignSuggestRow:SetScript("OnClick", function()
+			local ok, reason = addon.SuggestAssignments()
+			if not ok and reason == "nosync" then
+				print("PallyCue: Suggest needs synced paladins — waiting for their PallyPower/PallyCue state.")
+			end
+		end)
+
+		-- Simple-mode content: the four category blessing rows.
+		local simpleDefs = {
+			{ "melee", "Melee" },
+			{ "caster", "Caster" },
+			{ "tank", "Tank" },
+			{ "healer", "Healer" },
+		}
+		for _, def in ipairs(simpleDefs) do
+			local btn = NewAssignButton(f, "PallyCueAssignSimple" .. def[1])
+			btn.key = def[1]
+			btn.label:SetText(def[2])
+			btn:SetScript("OnClick", function()
+				CycleBlessing(def[1])
+			end)
+			assignSimpleRows[#assignSimpleRows + 1] = btn
+		end
+	end
+
+	if DB.mode == "simple" then
+		-- Simple window: category blessings only.
+		assignPallyRow:Hide()
+		assignSuggestRow:Hide()
+		for i = 1, PP_MAX_CLASS do
+			local btn = _G["PallyCueAssignBtn" .. i]
+			if btn then
+				btn:Hide()
+			end
+		end
+		wipe(assignRows)
+		assignCursorY = -36
+		for _, btn in ipairs(assignSimpleRows) do
+			btn:ClearAllPoints()
+			btn:SetPoint("TOPLEFT", 16, assignCursorY)
+			btn:Show()
+			assignCursorY = assignCursorY - ROW_H - ROW_GAP
+		end
+	else
+		-- Advanced window: the full assignment UI.
+		for _, btn in ipairs(assignSimpleRows) do
+			btn:Hide()
+		end
+
+		local tbl = PPClassTable()
+		assignPallys = addon.PPPaladinList()
+		if assignPage > #assignPallys then
+			assignPage = 1
+		end
+
+		local counts = {}
+		local units = PPInRaid() and raidUnits or partyUnits
+		for _, unit in ipairs(units) do
+			if UnitExists(unit) then
+				local isPet = unit:find("pet") and true or false
+				local id
+				if isPet then
+					id = tbl.PET
+				else
+					local _, class = UnitClass(unit)
+					id = class and tbl[class]
+				end
+				if id then
+					counts[id] = (counts[id] or 0) + 1
+				end
+			end
+		end
+
+		local ordered = {}
+		for id in pairs(counts) do
+			ordered[#ordered + 1] = id
+		end
+		if #ordered == 0 then
+			-- Solo: let the player pre-assign every class of this flavor.
+			for token, id in pairs(tbl) do
+				if token ~= "PET" or DB.watchPets then
+					ordered[#ordered + 1] = id
+				end
+			end
+		end
+		table.sort(ordered)
+
+		assignCursorY = -36
+		assignPallyRow:ClearAllPoints()
+		assignPallyRow:SetPoint("TOPLEFT", 16, assignCursorY)
+		assignPallyRow:Show()
+		assignCursorY = assignCursorY - ROW_H - ROW_GAP
+
+		wipe(assignRows)
+		for _, classID in ipairs(ordered) do
+			local btn = _G["PallyCueAssignBtn" .. classID] or MakeAssignRow(f, classID)
+			btn:ClearAllPoints()
+			btn:SetPoint("TOPLEFT", 16, assignCursorY)
+			btn:Show()
+			assignRows[classID] = { btn = btn, count = counts[classID] }
+			assignCursorY = assignCursorY - ROW_H - ROW_GAP
+		end
+		-- Hide rows from a previous (larger) group that no longer apply.
+		for i = 1, PP_MAX_CLASS do
+			local btn = _G["PallyCueAssignBtn" .. i]
+			if btn and not assignRows[i] then
+				btn:Hide()
+			end
+		end
+
+		if AssignCanLead() then
+			assignSuggestRow:ClearAllPoints()
+			assignSuggestRow:SetPoint("TOPLEFT", 16, assignCursorY)
+			assignSuggestRow:Show()
+			assignCursorY = assignCursorY - ROW_H - ROW_GAP
+		else
+			assignSuggestRow:Hide()
+		end
+	end
+
+	if not assignHint then
+		assignHint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+	end
+	if DB.mode == "simple" then
+		assignHint:SetText("A change · B back to setup")
+	else
+		local pally = AssignCurrentPally()
+		assignHint:SetText(pally == myName
+			and "A change · B back to setup · changes broadcast to the raid"
+			or (CanEditPaladin(pally) and "Editing " .. pally .. " · changes broadcast" or pally .. " · read-only"))
+	end
+	assignHint:ClearAllPoints()
+	assignHint:SetPoint("TOP", 0, assignCursorY - 2)
+	assignCursorY = assignCursorY - 16
+
+	f:SetFrameLevel(20)
+	f:SetHeight(24 - assignCursorY)
+end
+
+function addon.RefreshAssign()
+	if not assignBuilt then
+		return
+	end
+	local simple = DB.mode == "simple"
+	if assignSub then
+		assignSub:SetText(simple and "Blessings" or "Raid assignments")
+	end
+	if assignStatus then
+		assignStatus:SetText(simple and "" or addon.PPStatusText())
+	end
+	if simple then
+		for _, btn in ipairs(assignSimpleRows) do
+			local id = DB[btn.key]
+			btn.value:SetText(blessingNames[id] or "?")
+			btn.value:SetTextColor(unpack(GOLD))
+			btn.icon:SetTexture(blessingIcons[id] or "Interface\\Icons\\INV_Misc_QuestionMark")
+		end
+		return
+	end
+	local pally = AssignCurrentPally()
+	if assignPallyRow then
+		local editable = CanEditPaladin(pally)
+		local text = pally == myName and "You" or pally
+		if #assignPallys > 1 then
+			text = text .. string.format("  (%d/%d)", assignPage, #assignPallys)
+		end
+		assignPallyRow.value:SetText(text)
+		assignPallyRow.value:SetTextColor(unpack(editable and GOLD or OFFCOL))
+	end
+	for classID, row in pairs(assignRows) do
+		local btn = row.btn
+		if btn:IsShown() then
+			local id = (ppMirror[pally] or {})[classID] or 0
+			local text = id > 0 and (blessingNames[id] or "?") or "None"
+			if row.count and row.count > 0 then
+				text = text .. "  ·  " .. row.count
+			end
+			btn.value:SetText(text)
+			btn.value:SetTextColor(unpack(id > 0 and GOLD or OFFCOL))
+			btn.icon:SetTexture(id > 0 and blessingIcons[id] or "Interface\\Icons\\INV_Misc_QuestionMark")
+		end
+	end
+end
+
+function addon.AssignFirstButton()
+	if DB and DB.mode == "simple" then
+		for _, btn in ipairs(assignSimpleRows) do
+			if btn:IsShown() then
+				return btn
+			end
+		end
+	end
+	if assignPallyRow and assignPallyRow:IsShown() then
+		return assignPallyRow
+	end
+	for classID = 1, PP_MAX_CLASS do
+		local row = assignRows[classID]
+		if row and row.btn:IsShown() then
+			return row.btn
+		end
+	end
+	return nil
+end
+
+function addon.ToggleAssign()
+	addon.BuildSetup() -- idempotent; guarantees the dim layer exists
+	addon.BuildAssign()
+	if PallyCueAssign:IsShown() then
+		PallyCueAssign:Hide()
+	else
+		-- One panel at a time: the cursor should only see one surface.
+		PallyCueSetup:Hide()
+		addon.RefreshAssign()
+		PallyCueAssign:Show()
 		if PallyCueSetupDim then
 			PallyCueSetupDim:Show()
 		end
@@ -1787,10 +3202,18 @@ function addon:ADDON_LOADED(name)
 	events:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
 	pcall(events.RegisterEvent, events, "PLAYER_FOCUS_CHANGED")
 	pcall(events.RegisterEvent, events, "UNIT_THREAT_SITUATION_UPDATE")
+	events:RegisterEvent("CHAT_MSG_ADDON")
+	if RegisterAddonMessagePrefix then
+		pcall(RegisterAddonMessagePrefix, PP_PREFIX)
+	end
 end
 
 function addon:PLAYER_LOGIN()
+	myName = UnitName("player")
 	enabled = select(2, UnitClass("player")) == "PALADIN"
+	addon.PPScanSelf()
+	addon.PPSeed()
+	addon.PPRequestState()
 	addon.ApplyPosition()
 	addon.BindKeys()
 	if enabled then
@@ -1826,6 +3249,11 @@ function addon:PLAYER_ENTERING_WORLD()
 end
 
 function addon:GROUP_ROSTER_UPDATE()
+	local grouped = PPInGroup()
+	if grouped and not lastGrouped then
+		addon.PPRequestState()
+	end
+	lastGrouped = grouped
 	addon.QueueScan()
 end
 
@@ -1859,6 +3287,7 @@ function addon:UNIT_SPELLCAST_SUCCEEDED(unit)
 end
 
 function addon:SPELLS_CHANGED()
+	addon.PPScanSelf()
 	addon.QueueScan()
 end
 
@@ -1906,8 +3335,19 @@ SlashCmdList.PALLYCUE = function(msg)
 	msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
 	if msg == "scan" then
 		addon.Scan()
+	elseif msg == "assign" then
+		addon.ToggleAssign()
 	elseif msg == "status" then
+		local assigned = 0
+		for _, id in pairs(DB and DB.assign or {}) do
+			if id and id > 0 then
+				assigned = assigned + 1
+			end
+		end
 		print("PallyCue enabled=", tostring(enabled),
+			"mode=", DB and DB.mode,
+			"sync=", addon.PPStatusText(),
+			"assignedClasses=", assigned,
 			"watchOutsiders=", DB and tostring(DB.watchOutsiders),
 			"armed=", armed.spell, "on", armed.unit,
 			"macro=", armed.macro,
