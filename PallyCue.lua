@@ -966,6 +966,17 @@ local function PlaceClicker(onHud)
 	end
 end
 
+-- Returns the raid cursor's currently selected unit, or nil if the
+-- raid cursor is inactive / has no selection.  Used by ArmButton to
+-- avoid overwriting the unit that ConsolePort's rerouting set.
+local function RaidCursorUnit()
+	local rc = _G.ConsolePortRaidCursor
+	if not rc or not rc:IsShown() then
+		return nil
+	end
+	return rc:GetAttribute("cursorunit")
+end
+
 local function ArmButton(problem)
 	local btn = PallyCueRebuff
 	if InCombatLockdown() then
@@ -981,30 +992,43 @@ local function ArmButton(problem)
 		-- type=spell (not macro): a bar /click cannot nest into another macro button.
 		btn:SetAttribute("type", "spell")
 		btn:SetAttribute("spell", spell)
-		btn:SetAttribute("unit", unit)
 		btn:SetAttribute("type1", "spell")
 		btn:SetAttribute("spell1", spell)
-		btn:SetAttribute("unit1", unit)
 		btn:SetAttribute("type2", "spell")
 		btn:SetAttribute("spell2", spell)
-		btn:SetAttribute("unit2", unit)
 		btn:SetAttribute("macrotext", nil)
 		btn:SetAttribute("macrotext1", nil)
 		btn:SetAttribute("macrotext2", nil)
-		armed.unit = unit
 		armed.spell = spell
 		armed.macro = "spell:" .. tostring(spell)
+		-- If the raid cursor has a unit selected, its secure rerouting
+		-- owns the `unit` attribute (both in and out of combat).
+		-- Only set it ourselves when the raid cursor is not active.
+		local rcUnit = RaidCursorUnit()
+		if rcUnit then
+			btn:SetAttribute("unit", rcUnit)
+			btn:SetAttribute("unit1", rcUnit)
+			btn:SetAttribute("unit2", rcUnit)
+			armed.unit = rcUnit
+		else
+			btn:SetAttribute("unit", unit)
+			btn:SetAttribute("unit1", unit)
+			btn:SetAttribute("unit2", unit)
+			armed.unit = unit
+		end
 	else
 		btn:SetAttribute("type", nil)
 		btn:SetAttribute("spell", nil)
-		btn:SetAttribute("unit", nil)
 		btn:SetAttribute("type1", nil)
 		btn:SetAttribute("spell1", nil)
-		btn:SetAttribute("unit1", nil)
 		btn:SetAttribute("type2", nil)
 		btn:SetAttribute("spell2", nil)
-		btn:SetAttribute("unit2", nil)
 		btn:SetAttribute("macrotext", nil)
+		if not RaidCursorUnit() then
+			btn:SetAttribute("unit", nil)
+			btn:SetAttribute("unit1", nil)
+			btn:SetAttribute("unit2", nil)
+		end
 		armed.unit = nil
 		armed.spell = nil
 		armed.macro = nil
@@ -1532,31 +1556,37 @@ function addon.SetupConsolePort()
 	if not ConsolePort or not ConsolePort.AddInterfaceCursorFrame then
 		return
 	end
+
+	-- Setup panel hooks (existing behavior)
 	local f = PallyCueSetup
-	if f.cpHooked then
-		return
-	end
-	f.cpHooked = true
-	f:HookScript("OnShow", function(frame)
-		if PallyCueSetupDim then
-			PallyCueSetupDim:Show()
-		end
-		ConsolePort:AddInterfaceCursorFrame(frame)
-		local first = setupButtons[1]
-		if first then
-			if ConsolePort.SetCursorNode then
-				ConsolePort:SetCursorNode(first, nil, true)
-			elseif ConsolePort.SetCursorNodeIfActive then
-				ConsolePort:SetCursorNodeIfActive(first)
+	if not f.cpHooked then
+		f.cpHooked = true
+		f:HookScript("OnShow", function(frame)
+			if PallyCueSetupDim then
+				PallyCueSetupDim:Show()
 			end
-		end
-	end)
-	f:HookScript("OnHide", function(frame)
-		if PallyCueSetupDim then
-			PallyCueSetupDim:Hide()
-		end
-		ConsolePort:RemoveInterfaceCursorFrame(frame)
-	end)
+			ConsolePort:AddInterfaceCursorFrame(frame)
+			local first = setupButtons[1]
+			if first then
+				if ConsolePort.SetCursorNode then
+					ConsolePort:SetCursorNode(first, nil, true)
+				elseif ConsolePort.SetCursorNodeIfActive then
+					ConsolePort:SetCursorNodeIfActive(first)
+				end
+			end
+		end)
+		f:HookScript("OnHide", function(frame)
+			if PallyCueSetupDim then
+				PallyCueSetupDim:Hide()
+			end
+			ConsolePort:RemoveInterfaceCursorFrame(frame)
+		end)
+	end
+
+	-- Raid cursor integration is handled by RaidCursorUnit() in
+	-- ArmButton (reads ConsolePortRaidCursor's "cursorunit" attribute
+	-- every scan cycle) and the PreClick guard that skips
+	-- SelectOrSelfBlessing() when the raid cursor is active.
 end
 
 function addon.BuildSetup()
@@ -1766,6 +1796,12 @@ function addon:PLAYER_LOGIN()
 	if enabled then
 		PallyCueRebuff:SetScript("PreClick", function()
 			if InCombatLockdown() then
+				return
+			end
+			-- When the raid cursor has a unit selected, let ArmButton's
+			-- RaidCursorUnit() check handle targeting — don't override
+			-- with SelectOrSelfBlessing() which defaults to "player".
+			if RaidCursorUnit() then
 				return
 			end
 			if not armed.spell or armed.unit == "player" or IsSelectUnit(armed.unit) then
