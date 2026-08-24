@@ -1351,13 +1351,15 @@ function addon.UpdateHUD(problems)
 
 	if healthy then
 		PallyCuePip:Hide()
-		if DB.hideHealthy then
+		if DB.hideHealthy and not InCombatLockdown() then
 			-- Park the secure clicker so keybind / /click still work while the HUD is gone.
 			PlaceClicker(false)
-			if not InCombatLockdown() then
-				PallyCueFrame:Hide()
-			end
+			PallyCueFrame:Hide()
 		else
+			-- Either "Hide if healthy" is off, or combat lockdown keeps the
+			-- HUD visible (hiding it would strand the secure rebuff button,
+			-- which cannot be re-parented mid-fight). Render the healthy
+			-- state so resolved alerts do not linger on screen.
 			PallyCueFrame:Show()
 			PlaceClicker(true)
 			PallyCueRebuffIcon:SetTexture("Interface\\Icons\\Spell_Holy_HolyGuidance")
