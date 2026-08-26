@@ -19,7 +19,7 @@ Advanced mode speaks the PallyPower wire protocol (`PLPWR`), so it follows and e
 ## Use
 
 - Red / yellow cluster = something needs a buff. Press Rebuff (or tap the icon).
-- Type `/pc` for setup. When **Hide if healthy** is on, the HUD disappears completely while buffs are up (in and out of combat). Rebuff still works from the keybind or `/click` macro.
+- Type `/pc` for setup. When **Hide if healthy** is on, the HUD disappears completely while buffs are up (in and out of combat). Rebuff still works from the keybind or `/click` macro. **Only in combat** hides seal rows and center-text alerts out of combat; fading blessings still show on the HUD.
 - `/pallycue` or `/pc` opens setup. `/pc reset` recenters the frame. `/pc assign` opens the assignments menu (Advanced mode). `/pc status` prints mode and sync state.
 
 ## Modes
