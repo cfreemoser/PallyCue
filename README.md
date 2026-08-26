@@ -68,6 +68,23 @@ Releases are built by [CurseForge automatic packaging](https://support.curseforg
 
 The packaged zip uses `@project-version@` from the tag (see `.pkgmeta`).
 
+## Testing
+
+Two gates run on every push and pull request (`.github/workflows/ci.yml`):
+
+1. **luacheck** — static check for typo'd WoW APIs and unused/undefined globals. Config is `.luacheckrc`.
+2. **busted** — headless Lua 5.1 tests that load the real `PallyCue.lua` against a fake WoW API (`.tests/wow_api.lua`). Specs cover PLPWR parsing, rebuff target selection, and the AutoAssign port.
+
+```bash
+luarocks install luacheck busted
+luacheck PallyCue.lua
+busted -v
+```
+
+Without busted installed, `lua .tests/run.lua` runs the same specs with a tiny compatible runner.
+
+Tests live in `.tests/` so CurseForge packaging never ships them.
+
 ## License
 
 [MIT](LICENSE)
