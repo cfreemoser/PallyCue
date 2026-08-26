@@ -148,6 +148,8 @@ local lastAlert = {}
 local lastSeal
 local lastAura
 local armed = {}
+local lastRcUnit         -- last raid cursor unit we armed for
+local rcHooked           -- raid cursor attribute hook installed
 local listRows = {}
 local setupControls = {}
 local enabled
@@ -1119,18 +1121,58 @@ local function RaidCursorUnit()
 	return rc:GetAttribute("cursorunit")
 end
 
+-- Hook the raid cursor's "cursorunit" attribute so we can re-arm the
+-- rebuff button the moment the selection changes, instead of waiting
+-- for the next 1s scan tick (which never runs during combat lockdown).
+local function HookRaidCursor()
+	if rcHooked then
+		return
+	end
+	local rc = _G.ConsolePortRaidCursor
+	if not rc then
+		return
+	end
+	rcHooked = true
+	rc:HookScript("OnAttributeChanged", function(_, attribute)
+		if attribute == "cursorunit" and not InCombatLockdown() then
+			addon.Scan()
+		end
+	end)
+end
+
+-- Resolve which unit the button should cast on right now.  The raid
+-- cursor wins whenever it has a selection — that is the unit the
+-- player is actively pointing at.  The result is memoized via
+-- lastRcUnit so every scan recomputes the blessing for the *current*
+-- cursor target, keeping buff and target in sync.
+local function ResolveTargetUnit(problem)
+	local rcUnit = RaidCursorUnit()
+	if rcUnit then
+		if rcUnit ~= lastRcUnit then
+			lastRcUnit = rcUnit
+		end
+		return rcUnit
+	end
+	lastRcUnit = nil
+	local unit = problem.unit
+	if problem.kind == "blessing" or problem.kind == "greater" or problem.outsider then
+		unit = SelectedBlessUnit()
+	end
+	return unit
+end
+
 local function ArmButton(problem)
 	local btn = PallyCueRebuff
 	if InCombatLockdown() then
 		return
 	end
 	if problem and problem.spell and problem.unit and problem.state ~= "range" and problem.state ~= "dead" then
-		local unit = problem.unit
-		local spell = problem.spell
-		if problem.kind == "blessing" or problem.kind == "greater" or problem.outsider then
-			unit = SelectedBlessUnit()
-			spell = BestSpell(problem.blessingId or BlessingIdFor(select(2, UnitClass(unit)), unit), unit, false) or spell
-		end
+		local unit = ResolveTargetUnit(problem)
+		-- Always compute the blessing from the *effective* target: when
+		-- the raid cursor moves to a new unit, this picks that unit's
+		-- assigned blessing instead of the stale scan result's.
+		local id = problem.blessingId or BlessingIdFor(select(2, UnitClass(unit)), unit)
+		local spell = BestSpell(id, unit, false) or problem.spell
 		-- type=spell (not macro): a bar /click cannot nest into another macro button.
 		btn:SetAttribute("type", "spell")
 		btn:SetAttribute("spell", spell)
@@ -1143,21 +1185,10 @@ local function ArmButton(problem)
 		btn:SetAttribute("macrotext2", nil)
 		armed.spell = spell
 		armed.macro = "spell:" .. tostring(spell)
-		-- If the raid cursor has a unit selected, its secure rerouting
-		-- owns the `unit` attribute (both in and out of combat).
-		-- Only set it ourselves when the raid cursor is not active.
-		local rcUnit = RaidCursorUnit()
-		if rcUnit then
-			btn:SetAttribute("unit", rcUnit)
-			btn:SetAttribute("unit1", rcUnit)
-			btn:SetAttribute("unit2", rcUnit)
-			armed.unit = rcUnit
-		else
-			btn:SetAttribute("unit", unit)
-			btn:SetAttribute("unit1", unit)
-			btn:SetAttribute("unit2", unit)
-			armed.unit = unit
-		end
+		btn:SetAttribute("unit", unit)
+		btn:SetAttribute("unit1", unit)
+		btn:SetAttribute("unit2", unit)
+		armed.unit = unit
 	else
 		btn:SetAttribute("type", nil)
 		btn:SetAttribute("spell", nil)
@@ -1377,6 +1408,24 @@ function addon.UpdateHUD(problems)
 	PlaceClicker(true)
 	local nextAction = hudAction or castAction
 	if nextAction then
+		-- Show what the button will actually do: when the raid cursor
+		-- (or an outsider override) redirects the cast, the effective
+		-- target differs from the scan problem that supplied the icon.
+		if armed.spell and armed.unit then
+			local armedName = GetUnitName(armed.unit, false)
+			if armedName and (armed.unit ~= nextAction.unit) then
+				local _, class = UnitClass(armed.unit)
+				nextAction = {
+					kind = nextAction.kind,
+					unit = armed.unit,
+					spell = armed.spell,
+					icon = SpellIcon(armed.spell),
+					label = string.format("%s%s|r", ClassColor(class), armedName),
+					state = "ok",
+					count = nextAction.count,
+				}
+			end
+		end
 		PallyCueRebuffIcon:SetTexture(nextAction.icon)
 		PallyCueRebuffBorder:SetVertexColor(ColorFor(nextAction.state))
 		if nextAction.count and nextAction.count > 1 then
@@ -3223,16 +3272,31 @@ function addon:PLAYER_LOGIN()
 			if InCombatLockdown() then
 				return
 			end
-			-- When the raid cursor has a unit selected, let ArmButton's
-			-- RaidCursorUnit() check handle targeting — don't override
-			-- with SelectOrSelfBlessing() which defaults to "player".
-			if RaidCursorUnit() then
-				return
+			-- Recompute the blessing for the unit the button will
+			-- actually cast on (raid cursor target wins).  This keeps
+			-- buff and target in sync even if the last scan armed a
+			-- spell for someone else.
+			local unit = RaidCursorUnit() or armed.unit
+			if unit and unit ~= "player" and not IsSelectUnit(unit) and CanBless(unit) then
+				local _, class = UnitClass(unit)
+				local id = BlessingIdFor(class, unit)
+				local spell = BestSpell(id, unit, false)
+				if spell then
+					ArmButton({
+						kind = "blessing",
+						unit = unit,
+						spell = spell,
+						blessingId = id,
+						state = "ok",
+					})
+					return
+				end
 			end
-			if not armed.spell or armed.unit == "player" or IsSelectUnit(armed.unit) then
+			if not RaidCursorUnit() and (not armed.spell or armed.unit == "player" or IsSelectUnit(armed.unit)) then
 				ArmButton(SelectOrSelfBlessing())
 			end
 		end)
+		HookRaidCursor()
 		addon.QueueScan()
 		C_Timer.NewTicker(1, function()
 			if enabled then
@@ -3352,6 +3416,7 @@ SlashCmdList.PALLYCUE = function(msg)
 			"assignedClasses=", assigned,
 			"watchOutsiders=", DB and tostring(DB.watchOutsiders),
 			"armed=", armed.spell, "on", armed.unit,
+			"raidCursor=", RaidCursorUnit(),
 			"macro=", armed.macro,
 			"btnShown=", PallyCueRebuff and PallyCueRebuff:IsShown(),
 			"attr=", PallyCueRebuff and PallyCueRebuff:GetAttribute("macrotext"))
