@@ -12,11 +12,13 @@ jobs:
     name: luacheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: leafo/gh-actions-lua@v11
+      - uses: actions/checkout@v5
+      - uses: leafo/gh-actions-lua@v13
         with:
           luaVersion: "5.1"
-      - uses: leafo/gh-actions-luarocks@v4
+          # Lua 5.1's own sources warn on modern gcc; not our code.
+          luaCompileFlags: "MYCFLAGS=-w"
+      - uses: leafo/gh-actions-luarocks@v6
       - name: Install luacheck
         run: luarocks install luacheck
       - name: Lint addon
@@ -26,11 +28,12 @@ jobs:
     name: busted
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: leafo/gh-actions-lua@v11
+      - uses: actions/checkout@v5
+      - uses: leafo/gh-actions-lua@v13
         with:
           luaVersion: "5.1"
-      - uses: leafo/gh-actions-luarocks@v4
+          luaCompileFlags: "MYCFLAGS=-w"
+      - uses: leafo/gh-actions-luarocks@v6
       - name: Install busted
         run: luarocks install busted
       - name: Run tests
