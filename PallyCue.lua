@@ -1044,7 +1044,7 @@ local function Alert(problem)
 	if GetTime() - zoneAt < ZONE_SUPPRESS then
 		return
 	end
-	if not InFight() then
+	if DB.combatOnly and not InFight() then
 		return
 	end
 	if problem.state ~= "missing" then
@@ -1283,6 +1283,18 @@ local function UpdateList(problems)
 end
 
 function addon.UpdateHUD(problems)
+	-- "Only in combat" hides seal rows and center-text alerts out of combat.
+	-- Fading blessings stay on the HUD so you can renew between pulls.
+	if DB.combatOnly and not InFight() then
+		local visible = {}
+		for _, p in ipairs(problems) do
+			if p.kind ~= "seal" then
+				visible[#visible + 1] = p
+			end
+		end
+		problems = visible
+	end
+
 	local hudAction
 	for _, p in ipairs(problems) do
 		if p.kind ~= "blessing" or p.state == "missing" or p.state == "expiring" then
@@ -1309,18 +1321,6 @@ function addon.UpdateHUD(problems)
 				break
 			end
 		end
-	end
-
-	local fighting = InFight()
-	if not fighting then
-		local missing = {}
-		for _, p in ipairs(problems) do
-			if (p.kind == "blessing" or p.kind == "greater") and p.state == "missing" then
-				missing[#missing + 1] = p
-			end
-		end
-		problems = missing
-		hudAction = missing[1]
 	end
 
 	local castAction
