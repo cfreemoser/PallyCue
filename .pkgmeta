@@ -3,3 +3,7 @@ enable-nolib-creation: no
 
 ignore:
   - README.md
+  - .tests
+  - .github
+  - .luacheckrc
+  - .busted
